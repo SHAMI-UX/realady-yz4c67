@@ -1,4 +1,4 @@
-// 伊法魯斯之島 多人連線中繼伺服器（只轉送狀態，不存任何資料）
+// 伊法魯斯之島 多人連線中繼伺服器（連線只轉送狀態；帳號雲端存檔需設定 DATA_DIR 才會啟用）
 // 啟動： npm install ws && node server.js   （預設埠 8787，可用環境變數 PORT 改）
 const http = require('http');
 const { WebSocketServer } = require('ws');
@@ -7,7 +7,11 @@ const MAX_ROOM = +(process.env.MAX_ROOM || 8);      // 每個房間最多人數
 const MAX_BYTES = 1024;                             // 單則訊息上限
 const rooms = new Map();                            // 房間代碼 -> Set<ws>
 
-const server = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); res.end('ipharus relay ok\n'); });
+const accounts = require('./accounts');
+const server = http.createServer((req, res) => {
+  if (accounts.handle(req, res)) return;
+  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); res.end('ipharus relay ok\n');
+});
 const wss = new WebSocketServer({ server, maxPayload: MAX_BYTES });
 
 function leave(ws) {
