@@ -57,6 +57,113 @@ function meta(a) { const s = a.save; return s ? { rev: a.rev, lv: s.lv, at: s.at
 
 function authed(a, t) { if (typeof t !== 'string' || t.length < 20) return false; const h = tokHash(t); return (a.toks || []).some(x => same(x, h)); }
 
+
+// ===== 好友 =====
+const MAX_FR = +(process.env.MAX_FR || 20);               // 好友上限
+const sha = x => crypto.createHash('sha256').update(x).digest('hex').slice(0, 32);
+const frFile = n => path.join(DATA_DIR, 'fr_' + sha(n.toLowerCase()) + '.json');
+function readFr(n) { try { const o = JSON.parse(fs.readFileSync(frFile(n), 'utf8')); return { fr: o.fr || [], rin: o.rin || [], rout: o.rout || [] }; } catch (e) { return { fr: [], rin: [], rout: [] }; } }
+function writeFr(n, o) { const f = frFile(n), t = f + '.tmp'; fs.writeFileSync(t, JSON.stringify(o)); fs.renameSync(t, f); }
+const low = x => String(x).toLowerCase();
+const has = (arr, n) => arr.some(x => low(x) === low(n));
+const without = (arr, n) => arr.filter(x => low(x) !== low(n));
+const presence = new Map();   // 帳號小寫 -> { lv, map, room, at }（只放記憶體，重啟就清空）
+const invites = new Map();    // 收件人小寫 -> [{ from, room, kind, at }]
+const tokCache = new Map();   // 帳號小寫 -> { name, set }，避免每次都解析整個存檔檔案
+setInterval(() => { const now = Date.now(); for (const [k, p] of presence) if (now - p.at > 600000) presence.delete(k); for (const [k, l] of invites) { const r = l.filter(i => now - i.at < 120000); if (r.length) invites.set(k, r); else invites.delete(k); } }, 60000).unref();
+
+function authFast(name, t) {
+  if (typeof t !== 'string' || t.length < 20) return null;
+  const k = low(name), h = tokHash(t), c = tokCache.get(k);
+  if (c && c.set.has(h)) return c.name;
+  const a = readAcc(name);
+  if (!a || !authed(a, t)) return null;
+  tokCache.set(k, { name: a.name, set: new Set(a.toks) });
+  return a.name;
+}
+const ROOM_RE = /^[a-z0-9_-]{2,24}$/;
+const clampInt = (v, a, b) => Math.max(a, Math.min(b, +v | 0));
+
+function friendApi(res, route, name, m) {
+  const me = authFast(name, m.t);
+  if (!me) return send(res, 200, { ok: false, err: 'token', msg: '登入已失效，請重新登入' });
+  const lme = low(me), now = Date.now();
+  const f = readFr(me);
+
+  if (route === 'fr') {
+    if (!hit('fr:' + lme, 20, 60000)) return send(res, 429, { ok: false, err: 'rate', msg: '太頻繁' });
+    const p = m.p && typeof m.p === 'object' ? m.p : {};
+    presence.set(lme, { lv: clampInt(p.lv, 0, 9999), map: String(p.map || '').slice(0, 12), room: ROOM_RE.test(String(p.room || '')) ? String(p.room) : '', at: now });
+    const friends = f.fr.map(n => { const q = presence.get(low(n)), on = !!(q && now - q.at < 60000); return { n, on, lv: on ? q.lv : 0, map: on ? q.map : '', room: on ? q.room : '' }; });
+    const inv = (invites.get(lme) || []).filter(i => now - i.at < 120000);
+    return send(res, 200, { ok: true, friends, rin: f.rin, rout: f.rout, inv, max: MAX_FR });
+  }
+
+  if (route === 'fadd') {
+    if (!hit('fadd:' + lme, 20, 3600000)) return send(res, 429, { ok: false, err: 'rate', msg: '今天加太多次了，請稍後再試' });
+    const to = norm(m.to);
+    if (!okName(to)) return send(res, 200, { ok: false, err: 'name', msg: '帳號格式不對' });
+    if (low(to) === lme) return send(res, 200, { ok: false, err: 'self', msg: '不能加自己' });
+    const ta = readAcc(to);
+    if (!ta) return send(res, 200, { ok: false, err: 'none', msg: '找不到這個帳號' });
+    const tn = ta.name, g = readFr(tn);
+    if (has(f.fr, tn)) return send(res, 200, { ok: false, err: 'dup', msg: '已經是好友了' });
+    if (f.fr.length >= MAX_FR) return send(res, 200, { ok: false, err: 'full', msg: '你的好友已滿（' + MAX_FR + ' 人）' });
+    if (g.fr.length >= MAX_FR) return send(res, 200, { ok: false, err: 'full', msg: '對方好友已滿' });
+    if (has(f.rin, tn)) { // 對方也剛好加了我：直接成為好友
+      f.rin = without(f.rin, tn); g.rout = without(g.rout, me); f.fr.push(tn); g.fr.push(me);
+      writeFr(me, f); writeFr(tn, g);
+      return send(res, 200, { ok: true, state: 'friends', n: tn });
+    }
+    if (has(g.rin, me)) return send(res, 200, { ok: true, state: 'sent', n: tn });
+    if (g.rin.length >= 30) return send(res, 200, { ok: false, err: 'full', msg: '對方的好友請求太多了' });
+    g.rin.push(me); f.rout.push(tn);
+    writeFr(tn, g); writeFr(me, f);
+    return send(res, 200, { ok: true, state: 'sent', n: tn });
+  }
+
+  if (route === 'fok' || route === 'fno') {
+    const from = (f.rin.find(x => low(x) === low(norm(m.from)))) || '';
+    if (!from) return send(res, 200, { ok: false, err: 'none', msg: '這個請求已經不存在' });
+    const g = readFr(from);
+    f.rin = without(f.rin, from); g.rout = without(g.rout, me);
+    if (route === 'fok') {
+      if (f.fr.length >= MAX_FR) return send(res, 200, { ok: false, err: 'full', msg: '你的好友已滿（' + MAX_FR + ' 人）' });
+      if (g.fr.length >= MAX_FR) return send(res, 200, { ok: false, err: 'full', msg: '對方好友已滿' });
+      if (!has(f.fr, from)) f.fr.push(from);
+      if (!has(g.fr, me)) g.fr.push(me);
+    }
+    writeFr(me, f); writeFr(from, g);
+    return send(res, 200, { ok: true });
+  }
+
+  if (route === 'fdel') {
+    const t = String(m.n || '');
+    const tn = f.fr.find(x => low(x) === low(t)) || f.rout.find(x => low(x) === low(t)) || '';
+    if (!tn) return send(res, 200, { ok: true });
+    const g = readFr(tn);
+    f.fr = without(f.fr, tn); f.rout = without(f.rout, tn); g.fr = without(g.fr, me); g.rin = without(g.rin, me);
+    writeFr(me, f); writeFr(tn, g);
+    return send(res, 200, { ok: true });
+  }
+
+  if (route === 'finv') {
+    if (!hit('finv:' + lme, 30, 60000)) return send(res, 429, { ok: false, err: 'rate', msg: '邀請太頻繁' });
+    const room = String(m.room || '');
+    if (!ROOM_RE.test(room)) return send(res, 200, { ok: false, err: 'room', msg: '房間代碼不正確' });
+    const kind = m.kind === 'raid' ? 'raid' : 'room';
+    const list = (Array.isArray(m.to) ? m.to : []).slice(0, MAX_FR).map(String);
+    let n = 0;
+    for (const t of list) {
+      const tn = f.fr.find(x => low(x) === low(t)); if (!tn) continue;   // 只能邀請好友
+      const arr = (invites.get(low(tn)) || []).filter(i => low(i.from) !== lme && now - i.at < 120000);
+      arr.push({ from: me, room, kind, at: now }); invites.set(low(tn), arr.slice(-5)); n++;
+    }
+    return send(res, 200, { ok: true, n });
+  }
+  return send(res, 404, { ok: false, err: 'route' });
+}
+
 function api(req, res, route, m) {
   const ip = ipOf(req);
   if (route === 'info') return send(res, 200, { ok: true, on: true, maxSave: MAX_SAVE, inv: !!REG_CODE });
@@ -75,6 +182,8 @@ function api(req, res, route, m) {
     return send(res, 200, { ok: true, tok, meta: meta(a) });
   }
 
+  if (['fr', 'fadd', 'fok', 'fno', 'fdel', 'finv'].includes(route)) return friendApi(res, route, name, m);
+
   const a = readAcc(name);
   if (route === 'login') {
     const fk = 'fail:' + name.toLowerCase() + ':' + ip;
@@ -87,7 +196,7 @@ function api(req, res, route, m) {
     buckets.delete(fk); buckets.delete(gk);
     const tok = crypto.randomBytes(24).toString('hex');
     a.toks = (a.toks || []).concat(tokHash(tok)).slice(-MAX_TOK);
-    writeAcc(name, a);
+    writeAcc(name, a); tokCache.delete(low(name));
     return send(res, 200, { ok: true, tok, meta: meta(a) });
   }
 
@@ -104,12 +213,12 @@ function api(req, res, route, m) {
     writeAcc(name, a);
     return send(res, 200, { ok: true, meta: meta(a) });
   }
-  if (route === 'logout') { const h = tokHash(m.t); a.toks = a.toks.filter(x => !same(x, h)); writeAcc(name, a); return send(res, 200, { ok: true }); }
+  if (route === 'logout') { const h = tokHash(m.t); a.toks = a.toks.filter(x => !same(x, h)); writeAcc(name, a); tokCache.delete(low(name)); return send(res, 200, { ok: true }); }
   if (route === 'pass') {
     if (!okPass(m.np)) return send(res, 200, { ok: false, err: 'pass', msg: '新密碼要 6–64 字' });
     if (typeof m.p !== 'string' || !same(hashPw(m.p, a.salt), a.pw)) return send(res, 200, { ok: false, err: 'auth', msg: '舊密碼不正確' });
     a.salt = crypto.randomBytes(16).toString('hex'); a.pw = hashPw(m.np, a.salt); a.toks = [tokHash(m.t)];
-    writeAcc(name, a);
+    writeAcc(name, a); tokCache.delete(low(name));
     return send(res, 200, { ok: true });
   }
   return send(res, 404, { ok: false, err: 'route' });
