@@ -173,21 +173,22 @@ function friendApi(res, route, name, m) {
 // ===== 排行榜（永久，一個帳號只會有一列，自己刷新自己）=====
 const BOARD_FILE = ENABLED ? path.join(DATA_DIR, 'board.json') : '';
 const BOARD_TOP = 20;
-let board = { raid: {}, tower: {} };
-try { if (BOARD_FILE) { const o = JSON.parse(fs.readFileSync(BOARD_FILE, 'utf8')); board = { raid: o.raid || {}, tower: o.tower || {} }; } } catch (e) {}
+let board = { raid: {}, tower: {}, nicks: {} };
+try { if (BOARD_FILE) { const o = JSON.parse(fs.readFileSync(BOARD_FILE, 'utf8')); board = { raid: o.raid || {}, tower: o.tower || {}, nicks: o.nicks || {} }; } } catch (e) {}
 function saveBoard() { const t = BOARD_FILE + '.tmp'; fs.writeFileSync(t, JSON.stringify(board)); fs.renameSync(t, BOARD_FILE); }
 // 巨龍榜：比「傷害 ÷ 當時等級的標準值」；同分先達成的在前。無限塔榜：比最高層數；同層先達成的在前。
 const better = (k, x, y) => k === 'raid' ? (x.r > y.r) : (x.f > y.f);
 function sorted(k) {
-  return Object.keys(board[k]).map(n => Object.assign({ n }, board[k][n])).sort((x, y) => (k === 'raid' ? y.r - x.r : y.f - x.f) || x.at - y.at);
+  return Object.keys(board[k]).map(n => Object.assign({ a: n }, board[k][n], { n: board.nicks[n] || n })).sort((x, y) => (k === 'raid' ? y.r - x.r : y.f - x.f) || x.at - y.at);
 }
 function boardGet(res, who) {
   const out = {};
   for (const k of ['raid', 'tower']) {
     const all = sorted(k);
-    out[k] = all.slice(0, BOARD_TOP).map((o, i) => k === 'raid' ? { rk: i + 1, n: o.n, lv: o.lv, r: o.r, d: o.d } : { rk: i + 1, n: o.n, lv: o.lv, f: o.f });
-    const i = who ? all.findIndex(o => low(o.n) === low(who)) : -1;
-    out['me_' + k] = i >= 0 ? (k === 'raid' ? { rk: i + 1, n: all[i].n, lv: all[i].lv, r: all[i].r, d: all[i].d } : { rk: i + 1, n: all[i].n, lv: all[i].lv, f: all[i].f }) : null;
+    const row = (o, i) => Object.assign(k === 'raid' ? { rk: i + 1, n: o.n, lv: o.lv, r: o.r, d: o.d } : { rk: i + 1, n: o.n, lv: o.lv, f: o.f }, who && low(o.a) === low(who) ? { me: 1 } : {});
+    out[k] = all.slice(0, BOARD_TOP).map(row);
+    const i = who ? all.findIndex(o => low(o.a) === low(who)) : -1;
+    out['me_' + k] = i >= 0 ? row(all[i], i) : null;
     out['n_' + k] = all.length;
   }
   return send(res, 200, Object.assign({ ok: true }, out));
@@ -196,7 +197,8 @@ function boardPut(res, a, m) {
   const lme = low(a.name);
   if (!hit('bput:' + lme, 30, 60000)) return send(res, 429, { ok: false, err: 'rate', msg: '太頻繁' });
   const lv = clampInt(m.lv, 1, 9999);
-  const changed = [];
+  if (!board.nicks[a.name]) { const nk = String(m.nk || '').replace(/[\u0000-\u001f<>"'\\\/]/g, '').trim().slice(0, 10); board.nicks[a.name] = nk || a.name; changed0 = true; }
+  const changed = []; let changed0 = false;
   const put = (k, rec) => {
     const old = board[k][a.name];
     if (!old || better(k, rec, old)) { board[k][a.name] = Object.assign(rec, { lv, at: Date.now() }); changed.push(k); }
@@ -205,7 +207,7 @@ function boardPut(res, a, m) {
   const r = +m.r, d = +m.d, f = m.f | 0;
   if (Number.isFinite(r) && r > 0 && r <= 60 && Number.isFinite(d) && d > 0 && d < 1e18) put('raid', { r: Math.round(r * 1e4) / 1e4, d: Math.round(d) });
   if (f > 0 && f <= 9999) put('tower', { f });
-  if (changed.length) { try { saveBoard(); } catch (e) { console.error('board save', e && e.message); } }
+  if (changed.length || changed0) { try { saveBoard(); } catch (e) { console.error('board save', e && e.message); } }
   return send(res, 200, { ok: true, changed });
 }
 
