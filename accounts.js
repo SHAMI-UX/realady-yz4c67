@@ -99,8 +99,8 @@ function friendApi(res, route, name, m) {
   if (route === 'fr') {
     if (!hit('fr:' + lme, 20, 60000)) return send(res, 429, { ok: false, err: 'rate', msg: '太頻繁' });
     const p = m.p && typeof m.p === 'object' ? m.p : {};
-    presence.set(lme, { lv: clampInt(p.lv, 0, 9999), map: String(p.map || '').slice(0, 12), room: ROOM_RE.test(String(p.room || '')) ? String(p.room) : '', at: now });
-    const friends = f.fr.map(n => { const q = presence.get(low(n)), on = !!(q && now - q.at < 60000); return { n, on, lv: on ? q.lv : 0, map: on ? q.map : '', room: on ? q.room : '' }; });
+    presence.set(lme, { lv: clampInt(p.lv, 0, 9999), map: String(p.map || '').slice(0, 12), room: ROOM_RE.test(String(p.room || '')) ? String(p.room) : '', pid: /^[a-z0-9]{3,12}$/.test(String(p.pid || '')) ? String(p.pid) : '', at: now });
+    const friends = f.fr.map(n => { const q = presence.get(low(n)), on = !!(q && now - q.at < 60000); return { n, on, lv: on ? q.lv : 0, map: on ? q.map : '', room: on ? q.room : '', pid: on ? q.pid : '' }; });
     const inv = (invites.get(lme) || []).filter(i => now - i.at < 120000);
     return send(res, 200, { ok: true, friends, rin: f.rin, rout: f.rout, inv, max: MAX_FR });
   }
@@ -197,8 +197,8 @@ function boardPut(res, a, m) {
   const lme = low(a.name);
   if (!hit('bput:' + lme, 30, 60000)) return send(res, 429, { ok: false, err: 'rate', msg: '太頻繁' });
   const lv = clampInt(m.lv, 1, 9999);
-  if (!board.nicks[a.name]) { const nk = String(m.nk || '').replace(/[\u0000-\u001f<>"'\\\/]/g, '').trim().slice(0, 10); board.nicks[a.name] = nk || a.name; changed0 = true; }
   const changed = []; let changed0 = false;
+  if (!board.nicks[a.name]) { const nk = String(m.nk || '').replace(/[\u0000-\u001f<>"'\\\/]/g, '').trim().slice(0, 10); board.nicks[a.name] = nk || a.name; changed0 = true; }
   const put = (k, rec) => {
     const old = board[k][a.name];
     if (!old || better(k, rec, old)) { board[k][a.name] = Object.assign(rec, { lv, at: Date.now() }); changed.push(k); }
